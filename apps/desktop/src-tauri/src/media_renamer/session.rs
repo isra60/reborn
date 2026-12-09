@@ -30,6 +30,10 @@ pub const SUBTITLE_EXTENSIONS: &[&str] = &[
 const MAX_FILES: usize = 20_000;
 const MAX_DEPTH: usize = 12;
 
+fn positive_id(value: &str) -> Option<u64> {
+    value.parse().ok().filter(|id| *id > 0)
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "lowercase")]
 pub enum ScanMode {
@@ -90,9 +94,37 @@ pub struct Item {
     pub episode_dates: HashMap<(i32, i32), String>,
     pub error: Option<String>,
     pub renamed: bool,
+    /// Audio languages set by hand («Subir»), used instead of the detected
+    /// ones.
+    pub manual_languages: Vec<String>,
 }
 
 impl Item {
+    /// Audio languages for the name: the hand-set ones, else the detected
+    /// ones.
+    fn audio_languages(&self) -> Vec<String> {
+        if self.manual_languages.is_empty() {
+            self.details.audio_language_list()
+        } else {
+            self.manual_languages.clone()
+        }
+    }
+
+    /// Known audio languages for an upload, normalized to ISO 639-2 and
+    /// without `und` or repeats. Empty when the language is not known.
+    pub fn upload_languages(&self) -> Vec<String> {
+        let mut out: Vec<String> = Vec::new();
+        for l in self.audio_languages() {
+            let Some(code) = language_code(&l) else {
+                continue;
+            };
+            if !out.contains(&code) {
+                out.push(code);
+            }
+        }
+        out
+    }
+
     fn group_key(&self) -> (MediaKind, String, i32) {
         if !self.tmdb_id.is_empty() {
             return (self.kind, format!("tmdb:{}", self.tmdb_id), self.year);
@@ -182,6 +214,79 @@ pub struct RenameReport {
     pub failed: Vec<(u32, String)>,
 }
 
+/// The protocol form of an item's MediaInfo analysis, when there is one.
+/// Hand-set audio languages fill tracks whose language is unknown.
+fn media_info_of(it: &Item) -> Option<reborn_protocol::FileMediaInfo> {
+    let d = &it.details;
+    if d.source == MiSource::None || !d.has_any_data() {
+        return None;
+    }
+    let mut manual = it.manual_languages.iter();
+    Some(reborn_protocol::FileMediaInfo {
+        width: d.width,
+        height: d.height,
+        video_codec: d.video_codec.clone(),
+        hdr_format: d.hdr_format.clone(),
+        audio: d
+            .audio
+            .iter()
+            .map(|a| reborn_protocol::AudioStreamInfo {
+                codec: a.codec.clone(),
+                channels: a.channels,
+                language: if language_code(&a.language).is_some() {
+                    a.language.clone()
+                } else {
+                    manual.next().cloned().unwrap_or_else(|| a.language.clone())
+                },
+            })
+            .collect(),
+        subtitles: d
+            .subtitles
+            .iter()
+            .map(|s| reborn_protocol::SubtitleStreamInfo {
+                language: s.language.clone(),
+                forced: s.forced,
+            })
+            .collect(),
+        duration_secs: d.duration_secs,
+        container_title: d.container_title.clone(),
+        container_ext: d.container_ext.clone(),
+    })
+}
+
+/// ISO 639-2 code of a language tag or name (`es`, `spa`, `Español`), or
+/// `None` for `und` and what is not a language.
+fn language_code(value: &str) -> Option<String> {
+    // Latin American Spanish is its own language for uploads: never `spa`.
+    if is_latino(value) {
+        return Some("lat".into());
+    }
+    let code = lang::parse_language_from_string(value.trim());
+    (!code.is_empty() && !matches!(code.as_str(), "und" | "zxx" | "mis")).then_some(code)
+}
+
+fn is_latino(value: &str) -> bool {
+    let v = value.trim().to_lowercase().replace('_', "-");
+    matches!(
+        v.as_str(),
+        "lat"
+            | "latino"
+            | "latam"
+            | "es-419"
+            | "spa-419"
+            | "es-la"
+            | "es-mx"
+            | "es-ar"
+            | "es-co"
+            | "es-cl"
+            | "es-pe"
+            | "es-ve"
+            | "es-us"
+    ) || v.contains("latin america")
+        || v.contains("latinoam")
+        || v.contains("(419)")
+}
+
 #[derive(Default)]
 pub struct Session {
     pub items: Vec<Item>,
@@ -191,6 +296,26 @@ pub struct Session {
     journal: Vec<(u32, PathBuf, PathBuf)>,
     /// Optional persistent JSONL history file (used by the desktop app).
     history_path: Option<PathBuf>,
+    /// Session of the «Subir» tab: names are only proposed for the upload
+    /// (nothing is moved on disk), so a file that already has its normalized
+    /// name is ready, and existing files are not conflicts.
+    upload: bool,
+}
+
+/// What an item is uploaded as («Subir» tab): normalized names and folders,
+/// the same the renamer would give the files. Nothing is renamed on disk.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UploadPlan {
+    /// Normalized title used in the NZB and local manifest.
+    pub title: String,
+    /// Logical folders, e.g. `["Dark (2017) [tmdbid=70523]", "Temporada 2 1080p"]`.
+    pub folder: Vec<String>,
+    /// Each file on disk and its normalized name.
+    pub files: Vec<(PathBuf, String)>,
+    /// Provider identity and episode selection used when publishing this upload.
+    pub metadata: reborn_worker::local_upload::LocalMediaMetadata,
+    /// MediaInfo analysis of the main video file (the first of `files`).
+    pub media_info: Option<reborn_protocol::FileMediaInfo>,
 }
 
 /// Non-video extensions skipped immediately without opening the file to sniff
@@ -372,6 +497,14 @@ impl Session {
     pub fn with_history(path: PathBuf) -> Self {
         Self {
             history_path: Some(path),
+            ..Self::default()
+        }
+    }
+
+    /// Session of the «Subir» tab (see [`Session::upload`]).
+    pub fn for_upload() -> Self {
+        Self {
+            upload: true,
             ..Self::default()
         }
     }
@@ -600,6 +733,7 @@ impl Session {
                     episode_dates: HashMap::new(),
                     error: None,
                     renamed: false,
+                    manual_languages: Vec::new(),
                 };
                 match kind {
                     MediaKind::Movie => {
@@ -775,7 +909,7 @@ impl Session {
             )
             .set(
                 "movie.mediaInfoAudioLanguageList",
-                Value::List(d.audio_language_list()),
+                Value::List(it.audio_languages()),
             )
             .set(
                 "movie.videoFilesize",
@@ -818,13 +952,131 @@ impl Session {
             )
             .set(
                 "episode.mediaInfoAudioLanguageList",
-                Value::List(d.audio_language_list()),
+                Value::List(it.audio_languages()),
             )
             .set(
                 "episode.videoFilesize",
                 Value::Int(it.parts.iter().map(|p| p.size as i64).sum()),
             );
         show.merged(&v)
+    }
+
+    /// Values of every episode of `it`, for the file and season names.
+    fn episodes_values(it: &Item, show: &Values) -> Vec<Values> {
+        it.episodes
+            .iter()
+            .map(|e| {
+                // TvShowEpisodeAndSeasonParser.cleanEpisodeTitle: the
+                // title tmm parsed from the file stays when the
+                // provider has none
+                let title = it
+                    .episode_titles
+                    .get(&(it.season, *e))
+                    .cloned()
+                    .unwrap_or_else(|| {
+                        parse::clean_episode_title(&name_of(&it.parts[0].path), &it.title)
+                    });
+                Self::episode_values(it, show, *e, &title)
+            })
+            .collect()
+    }
+
+    /// Normalized names and folders of item `id` for an upload: the file
+    /// names the renamer would give (in place), plus the show and season
+    /// folders for episodes. Fails like [`Session::plan`], with a problem
+    /// code.
+    pub fn upload_plan(&self, id: u32) -> Result<UploadPlan, String> {
+        let it = self
+            .items
+            .iter()
+            .find(|i| i.id == id)
+            .ok_or_else(|| "not_found".to_string())?;
+        let c = it
+            .chosen
+            .as_ref()
+            .ok_or_else(|| "unidentified".to_string())?;
+        let audio_languages = it.upload_languages();
+        if audio_languages.is_empty() {
+            return Err("no_language".into());
+        }
+        // names in place: the folders are given separately
+        let in_place = Session {
+            options: Options::default(),
+            ..Session::default()
+        };
+        let moves = in_place.plan(it).map_err(|code| {
+            if code.is_empty() {
+                "unidentified".to_string()
+            } else {
+                code
+            }
+        })?;
+        let files: Vec<(PathBuf, String)> =
+            moves.into_iter().map(|(f, t)| (f, name_of(&t))).collect();
+        let stem = Path::new(&files[0].1)
+            .file_stem()
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let (title, folder) = match it.kind {
+            MediaKind::Movie => (stem, Vec::new()),
+            MediaKind::Tv => {
+                let show = Self::show_values(c);
+                let eps = Self::episodes_values(it, &show);
+                let show_folder = naming::tv_show_folder(naming::TV_SHOW_FOLDER, &show);
+                let season_folder = naming::tv_season_folder(
+                    naming::TV_SEASON_FOLDER,
+                    naming::TV_FILENAME,
+                    i64::from(it.season),
+                    &eps[0],
+                );
+                for comp in [&show_folder, &season_folder] {
+                    if let Err(p) = fsops::check_component(comp) {
+                        return Err(problem_code(p).into());
+                    }
+                }
+                // the episode file name lacks the show: put it first
+                (
+                    format!("{show_folder} - {stem}"),
+                    vec![show_folder, season_folder],
+                )
+            }
+        };
+        Ok(UploadPlan {
+            title,
+            folder,
+            files,
+            metadata: reborn_worker::local_upload::LocalMediaMetadata {
+                kind: match it.kind {
+                    MediaKind::Movie => reborn_worker::local_upload::LocalMediaKind::Movie,
+                    MediaKind::Tv => reborn_worker::local_upload::LocalMediaKind::Tv,
+                },
+                tmdb_id: positive_id(&c.tmdb_id).or_else(|| {
+                    (c.provider == Provider::Tmdb)
+                        .then(|| positive_id(&c.id))
+                        .flatten()
+                }),
+                tvdb_id: positive_id(&c.tvdb_id).or_else(|| {
+                    (c.provider == Provider::Tvdb)
+                        .then(|| positive_id(&c.id))
+                        .flatten()
+                }),
+                season: (it.kind == MediaKind::Tv)
+                    .then(|| u32::try_from(it.season).ok())
+                    .flatten(),
+                episodes: if it.kind == MediaKind::Tv {
+                    it.episodes
+                        .iter()
+                        .filter_map(|episode| u32::try_from(*episode).ok())
+                        .filter(|episode| *episode > 0)
+                        .collect()
+                } else {
+                    Vec::new()
+                },
+                audio_languages,
+                quality: Some(it.details.video_format()).filter(|q| !q.is_empty()),
+            },
+            media_info: media_info_of(it),
+        })
     }
 
     /// New paths for every file of `it`, or why there are none.
@@ -894,23 +1146,7 @@ impl Session {
                     return Err("episode_unknown".into());
                 }
                 let show = Self::show_values(c);
-                let eps: Vec<Values> = it
-                    .episodes
-                    .iter()
-                    .map(|e| {
-                        // TvShowEpisodeAndSeasonParser.cleanEpisodeTitle: the
-                        // title tmm parsed from the file stays when the
-                        // provider has none
-                        let title = it
-                            .episode_titles
-                            .get(&(it.season, *e))
-                            .cloned()
-                            .unwrap_or_else(|| {
-                                parse::clean_episode_title(&name_of(&it.parts[0].path), &it.title)
-                            });
-                        Self::episode_values(it, &show, *e, &title)
-                    })
-                    .collect();
+                let eps = Self::episodes_values(it, &show);
                 let base = naming::tv_episode_filename(naming::TV_FILENAME, &eps);
                 if base.is_empty() {
                     return Err("name_empty".into());
@@ -1066,12 +1302,15 @@ impl Session {
                     if claims.get(&fsops::compare_key(to)).copied().unwrap_or(0) > 1 {
                         status = Status::Conflict;
                         problem = Some("duplicate".into());
-                    } else if to.symlink_metadata().is_ok() && !fsops::same_file(from, to) {
+                    } else if !self.upload
+                        && to.symlink_metadata().is_ok()
+                        && !fsops::same_file(from, to)
+                    {
                         status = Status::Conflict;
                         problem = Some("exists".into());
                     }
                 }
-                if unchanged {
+                if unchanged && !self.upload {
                     status = Status::Unchanged;
                 }
                 proposed = list.first().map(|(_, t)| name_of(t));
@@ -1088,6 +1327,12 @@ impl Session {
         }
         if it.renamed && status == Status::Unchanged {
             status = Status::Renamed;
+        }
+        // «Subir» does not upload what has no known audio language: it is
+        // set by hand.
+        if self.upload && status == Status::Ready && it.upload_languages().is_empty() {
+            status = Status::Error;
+            problem = Some("no_language".into());
         }
         ItemView {
             id: it.id,
@@ -1119,6 +1364,13 @@ impl Session {
     /// Renames the given items (those ready and without conflicts). Each
     /// item's files move together: if one fails, the item is put back.
     pub fn rename(&mut self, ids: &[u32]) -> RenameReport {
+        if self.upload {
+            return RenameReport {
+                renamed: 0,
+                skipped: ids.len(),
+                failed: Vec::new(),
+            };
+        }
         let views: HashMap<u32, ItemView> = self.views().into_iter().map(|v| (v.id, v)).collect();
         let mut report = RenameReport {
             renamed: 0,
@@ -1687,6 +1939,27 @@ impl Session {
         }
     }
 
+    /// Hand-set audio languages (`spa, eng`; names like `español` work too).
+    /// An empty list goes back to the detected ones. Fails with
+    /// `bad_language` on a value that is not a language.
+    pub fn set_languages(&mut self, id: u32, languages: Vec<String>) -> Result<(), String> {
+        let mut codes: Vec<String> = Vec::new();
+        for l in languages
+            .iter()
+            .flat_map(|l| l.split([',', ' ', ';']))
+            .filter(|l| !l.trim().is_empty())
+        {
+            let code = language_code(l).ok_or_else(|| "bad_language".to_string())?;
+            if !codes.contains(&code) {
+                codes.push(code);
+            }
+        }
+        if let Some(item) = self.item_mut(id) {
+            item.manual_languages = codes;
+        }
+        Ok(())
+    }
+
     /// Manual movie/TV switch; clears the identification.
     pub fn set_kind(&mut self, id: u32, kind: MediaKind) {
         let Some(item) = self.item_mut(id) else {
@@ -1741,6 +2014,22 @@ fn problem_code(p: NameProblem) -> &'static str {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn latino_is_not_uploaded_as_spanish() {
+        for v in [
+            "lat",
+            "Latino",
+            "es-419",
+            "es_MX",
+            "Spanish (Latin America)",
+        ] {
+            assert_eq!(super::language_code(v).as_deref(), Some("lat"), "{v}");
+        }
+        for v in ["spa", "es", "es-ES", "Spanish", "Castellano"] {
+            assert_eq!(super::language_code(v).as_deref(), Some("spa"), "{v}");
+        }
+    }
+
     use super::*;
 
     fn write(p: &Path, bytes: &[u8]) {
@@ -1765,6 +2054,125 @@ mod tests {
             runtime_mins: None,
             seasons_count: 0,
         }
+    }
+
+    #[test]
+    fn upload_plan_carries_provider_identity_and_tv_episodes() {
+        let dir = tempfile::tempdir().expect("tmp");
+        let root = dir.path();
+        write(&root.join("Alien.1979.mkv"), b"movie");
+        write(&root.join("The.Office.S02E03.720p.mkv"), b"episode");
+
+        let mut movies = Session::for_upload();
+        movies.scan(&[root.to_path_buf()], ScanMode::Movies);
+        let alien = movies
+            .items
+            .iter_mut()
+            .find(|item| item.title == "Alien")
+            .expect("alien");
+        let alien_id = alien.id;
+        alien.chosen = Some(movie("Alien", 1979, "348"));
+        // no audio language known: not uploadable until it is typed in
+        assert_eq!(movies.upload_plan(alien_id), Err("no_language".into()));
+        let view = movies.views();
+        let v = view.iter().find(|v| v.id == alien_id).unwrap();
+        assert_eq!(
+            (v.status, v.problem.as_deref()),
+            (Status::Error, Some("no_language"))
+        );
+        assert_eq!(
+            movies.set_languages(alien_id, vec!["xx-nope".into()]),
+            Err("bad_language".into())
+        );
+        movies
+            .set_languages(alien_id, vec!["Español, eng".into(), "spa".into()])
+            .unwrap();
+        let movie_plan = movies.upload_plan(alien_id).expect("movie plan");
+        assert_eq!(movie_plan.metadata.audio_languages, ["spa", "eng"]);
+        // a fake file: no MediaInfo analysis to send
+        assert_eq!(movie_plan.media_info, None);
+        // with one, its HDR and tracks go along; hand-set languages fill the
+        // unknown ones
+        let alien = movies.items.iter_mut().find(|i| i.id == alien_id).unwrap();
+        alien.details = MediaDetails {
+            source: MiSource::Library,
+            width: 3840,
+            height: 2160,
+            video_codec: "h265".into(),
+            hdr_format: "HDR10+".into(),
+            audio: vec![
+                reborn_media::AudioTrack {
+                    codec: "Atmos".into(),
+                    channels: 8,
+                    language: String::new(),
+                },
+                reborn_media::AudioTrack {
+                    codec: "AC3".into(),
+                    channels: 6,
+                    language: "eng".into(),
+                },
+            ],
+            ..MediaDetails::default()
+        };
+        let mi = movies.upload_plan(alien_id).unwrap().media_info.unwrap();
+        assert_eq!(mi.hdr_format, "HDR10+");
+        assert_eq!(
+            mi.audio
+                .iter()
+                .map(|a| a.language.as_str())
+                .collect::<Vec<_>>(),
+            ["spa", "eng"]
+        );
+        assert!(
+            movie_plan.files[0].1.contains("spa"),
+            "{:?}",
+            movie_plan.files
+        );
+        assert_eq!(
+            movie_plan.metadata.kind,
+            reborn_worker::local_upload::LocalMediaKind::Movie
+        );
+        assert_eq!(movie_plan.metadata.tmdb_id, Some(348));
+        assert_eq!(movie_plan.metadata.season, None);
+        assert!(movie_plan.metadata.episodes.is_empty());
+
+        let mut tv = Session::default();
+        tv.scan(&[root.to_path_buf()], ScanMode::Tv);
+        let office = tv
+            .items
+            .iter_mut()
+            .find(|item| item.kind == MediaKind::Tv)
+            .expect("office");
+        let id = office.id;
+        office.season = 2;
+        office.episodes = vec![3];
+        office.episode_titles.insert((2, 3), "The Convict".into());
+        office.chosen = Some(Candidate {
+            provider: Provider::Tvdb,
+            kind: MediaKind::Tv,
+            id: "73244".into(),
+            title: "The Office".into(),
+            original_title: "The Office".into(),
+            year: 2005,
+            overview: String::new(),
+            has_poster: false,
+            score: 1.0,
+            tmdb_id: "2316".into(),
+            tvdb_id: "73244".into(),
+            release_date: String::new(),
+            runtime_mins: None,
+            seasons_count: 9,
+        });
+        tv.set_languages(id, vec!["eng".into()]).unwrap();
+        let tv_plan = tv.upload_plan(id).expect("TV plan");
+        assert_eq!(
+            tv_plan.metadata.kind,
+            reborn_worker::local_upload::LocalMediaKind::Tv
+        );
+        assert_eq!(tv_plan.metadata.tmdb_id, Some(2316));
+        assert_eq!(tv_plan.metadata.tvdb_id, Some(73244));
+        assert_eq!(tv_plan.metadata.season, Some(2));
+        assert_eq!(tv_plan.metadata.episodes, vec![3]);
     }
 
     #[test]
